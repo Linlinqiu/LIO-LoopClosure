@@ -15,6 +15,16 @@ def generate_launch_description():
     sc_dist_thres = LaunchConfiguration('sc_dist_thres')
     sc_max_radius = LaunchConfiguration('sc_max_radius')
     mapviz_filter_size = LaunchConfiguration('mapviz_filter_size')
+    keyframe_voxel_size = LaunchConfiguration('keyframe_voxel_size')
+    loop_icp_submap_search_num = LaunchConfiguration('loop_icp_submap_search_num')
+    loop_icp_min_source_points = LaunchConfiguration('loop_icp_min_source_points')
+    loop_icp_min_target_points = LaunchConfiguration('loop_icp_min_target_points')
+    loop_icp_max_correspondence_distance = LaunchConfiguration('loop_icp_max_correspondence_distance')
+    loop_icp_max_iterations = LaunchConfiguration('loop_icp_max_iterations')
+    loop_icp_transformation_epsilon = LaunchConfiguration('loop_icp_transformation_epsilon')
+    loop_icp_euclidean_fitness_epsilon = LaunchConfiguration('loop_icp_euclidean_fitness_epsilon')
+    loop_icp_ransac_iterations = LaunchConfiguration('loop_icp_ransac_iterations')
+    loop_icp_fitness_score_threshold = LaunchConfiguration('loop_icp_fitness_score_threshold')
 
     pgo_node = Node(
         package='lio_loopclosure',
@@ -28,6 +38,16 @@ def generate_launch_description():
                 'sc_dist_thres': sc_dist_thres,
                 'sc_max_radius': sc_max_radius,
                 'mapviz_filter_size': mapviz_filter_size,
+                'keyframe_voxel_size': keyframe_voxel_size,
+                'loop_icp_submap_search_num': loop_icp_submap_search_num,
+                'loop_icp_min_source_points': loop_icp_min_source_points,
+                'loop_icp_min_target_points': loop_icp_min_target_points,
+                'loop_icp_max_correspondence_distance': loop_icp_max_correspondence_distance,
+                'loop_icp_max_iterations': loop_icp_max_iterations,
+                'loop_icp_transformation_epsilon': loop_icp_transformation_epsilon,
+                'loop_icp_euclidean_fitness_epsilon': loop_icp_euclidean_fitness_epsilon,
+                'loop_icp_ransac_iterations': loop_icp_ransac_iterations,
+                'loop_icp_fitness_score_threshold': loop_icp_fitness_score_threshold,
                 'save_directory': save_directory,
                 'map_save_directory': map_save_directory,
             },
@@ -59,6 +79,16 @@ def generate_launch_description():
         DeclareLaunchArgument('sc_dist_thres', default_value='0.2'),
         DeclareLaunchArgument('sc_max_radius', default_value='80.0'),
         DeclareLaunchArgument('mapviz_filter_size', default_value='0.4'),
+        DeclareLaunchArgument('keyframe_voxel_size', default_value='0.4'),
+        DeclareLaunchArgument('loop_icp_submap_search_num', default_value='5'),
+        DeclareLaunchArgument('loop_icp_min_source_points', default_value='50'),
+        DeclareLaunchArgument('loop_icp_min_target_points', default_value='200'),
+        DeclareLaunchArgument('loop_icp_max_correspondence_distance', default_value='50.0'),
+        DeclareLaunchArgument('loop_icp_max_iterations', default_value='30'),
+        DeclareLaunchArgument('loop_icp_transformation_epsilon', default_value='1e-6'),
+        DeclareLaunchArgument('loop_icp_euclidean_fitness_epsilon', default_value='1e-6'),
+        DeclareLaunchArgument('loop_icp_ransac_iterations', default_value='5'),
+        DeclareLaunchArgument('loop_icp_fitness_score_threshold', default_value='0.3'),
         DeclareLaunchArgument(
             'save_directory',
             default_value=[EnvironmentVariable('HOME'), '/linqiu/datasets/data/'],
