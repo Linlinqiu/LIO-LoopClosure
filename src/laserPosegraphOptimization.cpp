@@ -199,6 +199,16 @@ double loopIcpTransformationEpsilon;
 double loopIcpEuclideanFitnessEpsilon;
 int loopIcpRansacIterations;
 double loopIcpFitnessScoreThreshold;
+std::string loopValidationMode = "legacy";
+double loopPoseDistanceThreshold = 0.0;
+int loopConfirmationCount = 1;
+
+struct LoopConfirmationState {
+    int prev_idx = -1;
+    int last_curr_idx = -1;
+    int count = 0;
+};
+LoopConfirmationState loopConfirmationState;
 
 pcl::VoxelGrid<PointType> downSizeFilterICP;
 std::mutex mtxICP;
@@ -787,6 +797,45 @@ double declarePositiveDoubleParameter(
     return value;
 }
 
+double declareNonNegativeDoubleParameter(
+    const rclcpp::Node::SharedPtr& node,
+    const std::string& name,
+    const double default_value)
+{
+    node->declare_parameter<double>(name, default_value);
+    const double value = node->get_parameter(name).as_double();
+    if (!std::isfinite(value) || value < 0.0) {
+        RCLCPP_WARN(node->get_logger(),
+                    "Parameter '%s' must be finite and >= 0; using default %.6g.",
+                    name.c_str(), default_value);
+        return default_value;
+    }
+    return value;
+}
+
+std::string declareChoiceParameter(
+    const rclcpp::Node::SharedPtr& node,
+    const std::string& name,
+    const std::string& default_value,
+    const std::vector<std::string>& choices)
+{
+    node->declare_parameter<std::string>(name, default_value);
+    const std::string value = node->get_parameter(name).as_string();
+    if (std::find(choices.begin(), choices.end(), value) == choices.end()) {
+        std::string joined;
+        for (const auto& choice : choices) {
+            if (!joined.empty())
+                joined += ", ";
+            joined += choice;
+        }
+        RCLCPP_WARN(node->get_logger(),
+                    "Parameter '%s' must be one of [%s]; using default '%s'.",
+                    name.c_str(), joined.c_str(), default_value.c_str());
+        return default_value;
+    }
+    return value;
+}
+
 void configureICP(pcl::IterativeClosestPoint<PointType, PointType>& icp)
 {
     icp.setMaxCorrespondenceDistance(loopIcpMaxCorrespondenceDistance);
@@ -1201,8 +1250,10 @@ void performSCLoopClosure(void)
         keyframe_count = int(keyframePoses.size());
     }
 
-    if( keyframe_count < scManager.NUM_EXCLUDE_RECENT) // do not try too early
+    if( keyframe_count < scManager.NUM_EXCLUDE_RECENT) { // do not try too early
+        loopConfirmationState = LoopConfirmationState{};
         return;
+    }
 
     SCLoopDetection detection;
     int curr_sc_idx = -1;
@@ -1213,36 +1264,93 @@ void performSCLoopClosure(void)
     }
 
     int SCclosestHistoryFrameID = detection.loop_id;
-    if( SCclosestHistoryFrameID != -1 ) {
-        int curr_node_idx;
-        {
-            std::lock_guard<std::mutex> lock(mKF);
-            if (curr_sc_idx < 0 || curr_sc_idx >= int(keyframePoses.size())) {
-                RCLCPP_WARN(g_node->get_logger(), "[SC loop] Scan Context index %d is inconsistent with %zu keyframes. Skip.", curr_sc_idx, keyframePoses.size());
-                return;
-            }
-            curr_node_idx = curr_sc_idx;
-        }
-
-        if( loopQueuedOrRunning.load() )
-            return;
-
-        const int prev_node_idx = SCclosestHistoryFrameID;
-        const float yaw_diff_rad = detection.yaw_diff_rad;
-        RCLCPP_INFO(g_node->get_logger(),
-                    "[SC loop] candidate prev=%d curr=%d sc_distance=%.6f sc_threshold=%.6f yaw_diff_rad=%.6f.",
-                    prev_node_idx, curr_node_idx, detection.sc_distance,
-                    detection.sc_dist_threshold, yaw_diff_rad);
-
-        {
-            std::lock_guard<std::mutex> lock(mBuf);
-            scLoopICPBuf.push(SCLoopCandidate{prev_node_idx, curr_node_idx, yaw_diff_rad,
-                                              detection.sc_distance, detection.sc_dist_threshold});
-            loopQueuedOrRunning.store(true);
-            markScPgoActive();
-        }
-        // addding actual 6D constraints in the other thread, icp_calculation.
+    if( SCclosestHistoryFrameID == -1 ) {
+        loopConfirmationState = LoopConfirmationState{};
+        return;
     }
+
+    int curr_node_idx = -1;
+    double pose_distance = -1.0;
+    {
+        std::lock_guard<std::mutex> lock(mKF);
+        if (curr_sc_idx < 0 || curr_sc_idx >= int(keyframePoses.size()) ||
+            curr_sc_idx >= int(keyframePosesUpdated.size())) {
+            RCLCPP_WARN(g_node->get_logger(), "[SC loop] Scan Context index %d is inconsistent with %zu keyframes. Skip.", curr_sc_idx, keyframePoses.size());
+            loopConfirmationState = LoopConfirmationState{};
+            return;
+        }
+        if (SCclosestHistoryFrameID < 0 ||
+            SCclosestHistoryFrameID >= int(keyframePosesUpdated.size())) {
+            RCLCPP_WARN(g_node->get_logger(), "[SC loop] Scan Context candidate %d is inconsistent with %zu optimized poses. Skip.", SCclosestHistoryFrameID, keyframePosesUpdated.size());
+            loopConfirmationState = LoopConfirmationState{};
+            return;
+        }
+        curr_node_idx = curr_sc_idx;
+        const Pose6D& prev_pose = keyframePosesUpdated[SCclosestHistoryFrameID];
+        const Pose6D& curr_pose = keyframePosesUpdated[curr_node_idx];
+        const double dx = prev_pose.x - curr_pose.x;
+        const double dy = prev_pose.y - curr_pose.y;
+        const double dz = prev_pose.z - curr_pose.z;
+        pose_distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
+    const bool hardened = loopValidationMode == "hardened";
+    if (hardened && loopPoseDistanceThreshold > 0.0 &&
+        pose_distance > loopPoseDistanceThreshold) {
+        RCLCPP_INFO(g_node->get_logger(),
+                    "[SC loop] candidate rejected prev=%d curr=%d reason=pose_distance pose_distance=%.6f pose_threshold=%.6f sc_distance=%.6f sc_threshold=%.6f.",
+                    SCclosestHistoryFrameID, curr_node_idx, pose_distance,
+                    loopPoseDistanceThreshold, detection.sc_distance,
+                    detection.sc_dist_threshold);
+        loopConfirmationState = LoopConfirmationState{};
+        return;
+    }
+
+    int confirmation = 1;
+    if (hardened && loopConfirmationCount > 1) {
+        if (loopConfirmationState.prev_idx == SCclosestHistoryFrameID &&
+            curr_node_idx > loopConfirmationState.last_curr_idx) {
+            confirmation = std::min(loopConfirmationState.count + 1, loopConfirmationCount);
+        } else if (loopConfirmationState.prev_idx == SCclosestHistoryFrameID &&
+                   curr_node_idx == loopConfirmationState.last_curr_idx) {
+            confirmation = loopConfirmationState.count;
+        } else {
+            confirmation = 1;
+        }
+        loopConfirmationState = LoopConfirmationState{
+            SCclosestHistoryFrameID, curr_node_idx, confirmation};
+        if (confirmation < loopConfirmationCount) {
+            RCLCPP_INFO(g_node->get_logger(),
+                        "[SC loop] candidate confirmation prev=%d curr=%d confirmation=%d/%d sc_distance=%.6f sc_threshold=%.6f pose_distance=%.6f.",
+                        SCclosestHistoryFrameID, curr_node_idx, confirmation,
+                        loopConfirmationCount, detection.sc_distance,
+                        detection.sc_dist_threshold, pose_distance);
+            return;
+        }
+    } else {
+        loopConfirmationState = LoopConfirmationState{};
+    }
+
+    if( loopQueuedOrRunning.load() )
+        return;
+
+    const int prev_node_idx = SCclosestHistoryFrameID;
+    const float yaw_diff_rad = detection.yaw_diff_rad;
+    RCLCPP_INFO(g_node->get_logger(),
+                "[SC loop] candidate prev=%d curr=%d sc_distance=%.6f sc_threshold=%.6f yaw_diff_rad=%.6f pose_distance=%.6f confirmation=%d/%d.",
+                prev_node_idx, curr_node_idx, detection.sc_distance,
+                detection.sc_dist_threshold, yaw_diff_rad, pose_distance,
+                confirmation, loopConfirmationCount);
+
+    {
+        std::lock_guard<std::mutex> lock(mBuf);
+        scLoopICPBuf.push(SCLoopCandidate{prev_node_idx, curr_node_idx, yaw_diff_rad,
+                                          detection.sc_distance, detection.sc_dist_threshold});
+        loopQueuedOrRunning.store(true);
+        markScPgoActive();
+    }
+    loopConfirmationState = LoopConfirmationState{};
+    // addding actual 6D constraints in the other thread, icp_calculation.
 } // performSCLoopClosure
 
 void process_lcd(void)
@@ -1637,6 +1745,13 @@ int main(int argc, char **argv)
     loopIcpRansacIterations = declareIntParameterAtLeast(g_node, "loop_icp_ransac_iterations", 5, 0);
     loopIcpFitnessScoreThreshold = declarePositiveDoubleParameter(
         g_node, "loop_icp_fitness_score_threshold", 0.3);
+    loopValidationMode = declareChoiceParameter(
+        g_node, "loop_validation_mode", "legacy",
+        std::vector<std::string>{"legacy", "hardened"});
+    loopPoseDistanceThreshold = declareNonNegativeDoubleParameter(
+        g_node, "loop_pose_distance_threshold", 0.0);
+    loopConfirmationCount = declareIntParameterAtLeast(
+        g_node, "loop_confirmation_count", 1, 1);
 
     ISAM2Params parameters;
     parameters.relinearizeThreshold = 0.01;
