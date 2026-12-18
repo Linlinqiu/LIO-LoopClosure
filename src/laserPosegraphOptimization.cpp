@@ -189,6 +189,16 @@ noiseModel::Base::shared_ptr robustGPSNoise;
 pcl::VoxelGrid<PointType> downSizeFilterScancontext;
 SCManager scManager;
 double scDistThres, scMaximumRadius;
+double keyframeVoxelSize;
+int loopIcpSubmapSearchNum;
+int loopIcpMinSourcePoints;
+int loopIcpMinTargetPoints;
+double loopIcpMaxCorrespondenceDistance;
+int loopIcpMaxIterations;
+double loopIcpTransformationEpsilon;
+double loopIcpEuclideanFitnessEpsilon;
+int loopIcpRansacIterations;
+double loopIcpFitnessScoreThreshold;
 
 pcl::VoxelGrid<PointType> downSizeFilterICP;
 std::mutex mtxICP;
@@ -743,6 +753,48 @@ ICPMatchStats computeICPMatchStats(
     }
     return stats;
 }
+
+int declareIntParameterAtLeast(
+    const rclcpp::Node::SharedPtr& node,
+    const std::string& name,
+    const int default_value,
+    const int minimum)
+{
+    node->declare_parameter<int>(name, default_value);
+    const int value = node->get_parameter(name).as_int();
+    if (value < minimum) {
+        RCLCPP_WARN(node->get_logger(),
+                    "Parameter '%s' must be >= %d; using default %d.",
+                    name.c_str(), minimum, default_value);
+        return default_value;
+    }
+    return value;
+}
+
+double declarePositiveDoubleParameter(
+    const rclcpp::Node::SharedPtr& node,
+    const std::string& name,
+    const double default_value)
+{
+    node->declare_parameter<double>(name, default_value);
+    const double value = node->get_parameter(name).as_double();
+    if (!std::isfinite(value) || value <= 0.0) {
+        RCLCPP_WARN(node->get_logger(),
+                    "Parameter '%s' must be finite and > 0; using default %.6g.",
+                    name.c_str(), default_value);
+        return default_value;
+    }
+    return value;
+}
+
+void configureICP(pcl::IterativeClosestPoint<PointType, PointType>& icp)
+{
+    icp.setMaxCorrespondenceDistance(loopIcpMaxCorrespondenceDistance);
+    icp.setMaximumIterations(loopIcpMaxIterations);
+    icp.setTransformationEpsilon(loopIcpTransformationEpsilon);
+    icp.setEuclideanFitnessEpsilon(loopIcpEuclideanFitnessEpsilon);
+    icp.setRANSACIterations(loopIcpRansacIterations);
+}
 } // namespace
 
 
@@ -750,7 +802,7 @@ std::optional<gtsam::Pose3> doICPVirtualRelative(int _loop_kf_idx, int _curr_kf_
 {
     // Build source (current keyframe alone) and target (history submap) clouds.
     // makeICPCloud returns by value — no shared_ptr refcount manipulation.
-    int historyKeyframeSearchNum = 5;
+    const int historyKeyframeSearchNum = loopIcpSubmapSearchNum;
     pcl::PointCloud<PointType> cureKeyframeCloud = makeICPCloud(_curr_kf_idx, 0);
     pcl::PointCloud<PointType> targetKeyframeCloud = makeICPCloud(_loop_kf_idx, historyKeyframeSearchNum);
     if (cureKeyframeCloud.empty() || targetKeyframeCloud.empty()) {
@@ -765,10 +817,12 @@ std::optional<gtsam::Pose3> doICPVirtualRelative(int _loop_kf_idx, int _curr_kf_
     pcl::removeNaNFromPointCloud(cureKeyframeCloud, cureKeyframeCloud, indices_source);
     pcl::removeNaNFromPointCloud(targetKeyframeCloud, targetKeyframeCloud, indices_target);
 
-    if (cureKeyframeCloud.size() < 50 || targetKeyframeCloud.size() < 200) {
+    if (cureKeyframeCloud.size() < static_cast<std::size_t>(loopIcpMinSourcePoints) ||
+        targetKeyframeCloud.size() < static_cast<std::size_t>(loopIcpMinTargetPoints)) {
         RCLCPP_WARN(g_node->get_logger(),
-                    "[SC loop] ICP rejected prev=%d curr=%d reason=too_few_points source=%zu target=%zu source_min=50 target_min=200.",
-                    _loop_kf_idx, _curr_kf_idx, cureKeyframeCloud.size(), targetKeyframeCloud.size());
+                    "[SC loop] ICP rejected prev=%d curr=%d reason=too_few_points source=%zu target=%zu source_min=%d target_min=%d.",
+                    _loop_kf_idx, _curr_kf_idx, cureKeyframeCloud.size(), targetKeyframeCloud.size(),
+                    loopIcpMinSourcePoints, loopIcpMinTargetPoints);
         return std::nullopt;
     }
 
@@ -787,11 +841,7 @@ std::optional<gtsam::Pose3> doICPVirtualRelative(int _loop_kf_idx, int _curr_kf_
 
     // ICP Settings
     pcl::IterativeClosestPoint<PointType, PointType> icp;
-    icp.setMaxCorrespondenceDistance(50);
-    icp.setMaximumIterations(30);
-    icp.setTransformationEpsilon(1e-6);
-    icp.setEuclideanFitnessEpsilon(1e-6);
-    icp.setRANSACIterations(5);
+    configureICP(icp);
 
     // Wrap shared_ptrs around our value clouds for PCL's shared_ptr-based API
     // These are lightweight wrappers created just before use — no storage or aliasing.
@@ -842,11 +892,7 @@ std::optional<gtsam::Pose3> doICPVirtualRelative(int _loop_kf_idx, int _curr_kf_
 
     for (const auto& candidate : init_guess_candidates) {
         pcl::IterativeClosestPoint<PointType, PointType> icp_try;
-        icp_try.setMaxCorrespondenceDistance(50);
-        icp_try.setMaximumIterations(30);
-        icp_try.setTransformationEpsilon(1e-6);
-        icp_try.setEuclideanFitnessEpsilon(1e-6);
-        icp_try.setRANSACIterations(5);
+        configureICP(icp_try);
         icp_try.setInputSource(cureKeyframeCloudPtr);
         icp_try.setInputTarget(targetKeyframeCloudPtr);
 
@@ -863,22 +909,20 @@ std::optional<gtsam::Pose3> doICPVirtualRelative(int _loop_kf_idx, int _curr_kf_
         }
     }
 
-    float loopFitnessScoreThreshold = 0.3;
-    const double max_correspondence_distance = 50.0;
-    const double inlier_distance = std::sqrt(loopFitnessScoreThreshold);
+    const double inlier_distance = std::sqrt(loopIcpFitnessScoreThreshold);
     if (best_converged == false) {
         RCLCPP_WARN(g_node->get_logger(),
                     "[SC loop] ICP rejected prev=%d curr=%d reason=not_converged best_fitness=%f threshold=%.3f.",
-                    _loop_kf_idx, _curr_kf_idx, best_score, loopFitnessScoreThreshold);
+                    _loop_kf_idx, _curr_kf_idx, best_score, loopIcpFitnessScoreThreshold);
         return std::nullopt;
     }
-    if (best_score > loopFitnessScoreThreshold) {
+    if (best_score > loopIcpFitnessScoreThreshold) {
         const ICPMatchStats stats = computeICPMatchStats(
             cureKeyframeCloud, targetKeyframeCloudPtr, best_transform,
-            max_correspondence_distance, inlier_distance);
+            loopIcpMaxCorrespondenceDistance, inlier_distance);
         RCLCPP_INFO(g_node->get_logger(),
                     "[SC loop] ICP rejected prev=%d curr=%d reason=fitness_above_threshold fitness=%f threshold=%.3f matched_points=%zu inlier_points=%zu.",
-                    _loop_kf_idx, _curr_kf_idx, best_score, loopFitnessScoreThreshold,
+                    _loop_kf_idx, _curr_kf_idx, best_score, loopIcpFitnessScoreThreshold,
                     stats.correspondence_points, stats.inlier_points);
         return std::nullopt;
     }
@@ -895,10 +939,10 @@ std::optional<gtsam::Pose3> doICPVirtualRelative(int _loop_kf_idx, int _curr_kf_
 
     const ICPMatchStats stats = computeICPMatchStats(
         cureKeyframeCloud, targetKeyframeCloudPtr, transform_matrix,
-        max_correspondence_distance, inlier_distance);
+        loopIcpMaxCorrespondenceDistance, inlier_distance);
     RCLCPP_INFO(g_node->get_logger(),
                 "[SC loop] ICP accepted prev=%d curr=%d fitness=%f threshold=%.3f matched_points=%zu inlier_points=%zu.",
-                _loop_kf_idx, _curr_kf_idx, best_score, loopFitnessScoreThreshold,
+                _loop_kf_idx, _curr_kf_idx, best_score, loopIcpFitnessScoreThreshold,
                 stats.correspondence_points, stats.inlier_points);
 
     Eigen::Affine3f correctionLidarFrame;
@@ -1579,6 +1623,21 @@ int main(int argc, char **argv)
     g_node->declare_parameter<double>("sc_max_radius", 80.0);
     scMaximumRadius = g_node->get_parameter("sc_max_radius").as_double();
 
+    keyframeVoxelSize = declarePositiveDoubleParameter(g_node, "keyframe_voxel_size", 0.4);
+    loopIcpSubmapSearchNum = declareIntParameterAtLeast(g_node, "loop_icp_submap_search_num", 5, 0);
+    loopIcpMinSourcePoints = declareIntParameterAtLeast(g_node, "loop_icp_min_source_points", 50, 1);
+    loopIcpMinTargetPoints = declareIntParameterAtLeast(g_node, "loop_icp_min_target_points", 200, 1);
+    loopIcpMaxCorrespondenceDistance = declarePositiveDoubleParameter(
+        g_node, "loop_icp_max_correspondence_distance", 50.0);
+    loopIcpMaxIterations = declareIntParameterAtLeast(g_node, "loop_icp_max_iterations", 30, 1);
+    loopIcpTransformationEpsilon = declarePositiveDoubleParameter(
+        g_node, "loop_icp_transformation_epsilon", 1e-6);
+    loopIcpEuclideanFitnessEpsilon = declarePositiveDoubleParameter(
+        g_node, "loop_icp_euclidean_fitness_epsilon", 1e-6);
+    loopIcpRansacIterations = declareIntParameterAtLeast(g_node, "loop_icp_ransac_iterations", 5, 0);
+    loopIcpFitnessScoreThreshold = declarePositiveDoubleParameter(
+        g_node, "loop_icp_fitness_score_threshold", 0.3);
+
     ISAM2Params parameters;
     parameters.relinearizeThreshold = 0.01;
     parameters.relinearizeSkip = 1;
@@ -1588,7 +1647,7 @@ int main(int argc, char **argv)
     scManager.setSCdistThres(scDistThres);
     scManager.setMaximumRadius(scMaximumRadius);
 
-    float filter_size = 0.4;
+    const float filter_size = static_cast<float>(keyframeVoxelSize);
     downSizeFilterScancontext.setLeafSize(filter_size, filter_size, filter_size);
     downSizeFilterICP.setLeafSize(filter_size, filter_size, filter_size);
 
