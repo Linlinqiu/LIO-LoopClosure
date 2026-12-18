@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <memory>
 #include <iostream>
+#include <limits>
 
 #include <Eigen/Dense>
 
@@ -48,6 +49,14 @@ float xy2theta( const float & _x, const float & _y );
 MatrixXd circshift( MatrixXd &_mat, int _num_shift );
 std::vector<float> eig2stdvec( MatrixXd _eigmat );
 
+struct SCLoopDetection
+{
+    int loop_id { -1 };
+    float yaw_diff_rad { 0.0f };
+    double sc_distance { std::numeric_limits<double>::max() };
+    double sc_dist_threshold { 0.0 };
+};
+
 
 class SCManager
 {
@@ -65,6 +74,7 @@ public:
     // User-side API
     void makeAndSaveScancontextAndKeys( pcl::PointCloud<SCPointType> & _scan_down );
     std::pair<int, float> detectLoopClosureID( void ); // int: nearest node index, float: relative yaw  
+    SCLoopDetection detectLoopClosureIDWithInfo( void );
 
     // for ltslam 
     // User-side API for multi-session

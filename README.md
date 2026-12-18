@@ -104,9 +104,28 @@ ros2 launch lio_loopclosure pointlio_mid360.launch.py
 | `sc_dist_thres` | 0.2 / 0.3 | Scan Context 余弦距离阈值，低于该值视为回环 |
 | `sc_max_radius` | 80.0 / 40.0 | Scan Context 分格的最大有效距离（米） |
 | `mapviz_filter_size` | 0.4 | 地图可视化体素滤波的叶子大小（米） |
+| `keyframe_voxel_size` | 0.4 | 关键帧点云降采样体素叶子大小（米） |
+| `loop_icp_submap_search_num` | 5 | ICP 目标子图前后扩展的关键帧数量 |
+| `loop_icp_min_source_points` | 50 | ICP 源点云最少点数 |
+| `loop_icp_min_target_points` | 200 | ICP 目标点云最少点数 |
+| `loop_icp_max_correspondence_distance` | 50.0 | ICP 最大对应点距离（米） |
+| `loop_icp_max_iterations` | 30 | ICP 最大迭代次数 |
+| `loop_icp_transformation_epsilon` | 1e-6 | ICP 变换收敛阈值 |
+| `loop_icp_euclidean_fitness_epsilon` | 1e-6 | ICP 欧氏误差收敛阈值 |
+| `loop_icp_ransac_iterations` | 5 | ICP RANSAC 迭代次数 |
+| `loop_icp_fitness_score_threshold` | 0.3 | ICP 接受回环的最大 fitness score |
+| `loop_validation_mode` | `legacy` | 回环验证模式：`legacy` 保持原有行为，`hardened` 启用候选门限 |
+| `loop_pose_distance_threshold` | 0.0 | hardened 模式下候选历史帧与当前帧的平移距离上限（米）；0 表示禁用 |
+| `loop_confirmation_count` | 1 | hardened 模式下同一历史候选连续确认所需的检测次数；1 表示禁用 |
 | `save_directory` | `$HOME/.../data/` | 保存优化位姿和逐帧点云的目录 |
 | `map_save_directory` | `$HOME/.../map/` | 保存 PCD 地图文件的目录 |
 | `rviz_lio_loopclosure` | `true` / `false` | 是否自动启动 RViz2 可视化 |
+
+回环验证参数默认保持 `legacy` 行为，便于兼容已有配置。启用 `loop_validation_mode:=hardened` 后，
+`loop_pose_distance_threshold` 会在进入 ICP 前拒绝位姿距离过大的候选，`loop_confirmation_count`
+要求同一历史候选在连续检测中再次被检出后才入队。建议先在 `loop_validation_mode:=hardened` 且
+两个门限保持关闭（阈值 0、确认数 1）下收集日志，再按场景尺度设置距离阈值和确认帧数；日志中的
+`candidate rejected` 与 `candidate confirmation` 可用于调参。
 
 ### 生成地图的典型流程
 
