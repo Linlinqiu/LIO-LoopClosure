@@ -333,7 +333,7 @@ std::pair<int, float> SCManager::detectLoopClosureIDBetweenSession (std::vector<
 } // SCManager::detectLoopClosureIDBetweenSession
 
 
-std::pair<int, float> SCManager::detectLoopClosureID ( void )
+SCLoopDetection SCManager::detectLoopClosureIDWithInfo ( void )
 {
     int loop_id { -1 }; // init with -1, -1 means no loop (== LeGO-LOAM's variable "closestHistoryFrameID")
 
@@ -345,7 +345,10 @@ std::pair<int, float> SCManager::detectLoopClosureID ( void )
      */
     if( (int)polarcontext_invkeys_mat_.size() < NUM_EXCLUDE_RECENT + 1)
     {
-        std::pair<int, float> result {loop_id, 0.0};
+        SCLoopDetection result;
+        result.loop_id = loop_id;
+        result.yaw_diff_rad = 0.0f;
+        result.sc_dist_threshold = SC_DIST_THRES;
         return result; // Early return 
     }
 
@@ -420,10 +423,20 @@ std::pair<int, float> SCManager::detectLoopClosureID ( void )
 
     // To do: return also nn_align (i.e., yaw diff)
     float yaw_diff_rad = deg2rad(nn_align * PC_UNIT_SECTORANGLE);
-    std::pair<int, float> result {loop_id, yaw_diff_rad};
+    SCLoopDetection result;
+    result.loop_id = loop_id;
+    result.yaw_diff_rad = yaw_diff_rad;
+    result.sc_distance = min_dist;
+    result.sc_dist_threshold = SC_DIST_THRES;
 
     return result;
 
-} // SCManager::detectLoopClosureID
+} // SCManager::detectLoopClosureIDWithInfo
+
+std::pair<int, float> SCManager::detectLoopClosureID ( void )
+{
+    const SCLoopDetection detection = detectLoopClosureIDWithInfo();
+    return { detection.loop_id, detection.yaw_diff_rad };
+}
 
 // } // namespace SC2
