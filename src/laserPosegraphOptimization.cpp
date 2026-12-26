@@ -65,6 +65,7 @@
 #include <gtsam/nonlinear/ISAM2.h>
 
 #include "lio_loopclosure/common.h"
+#include "lio_loopclosure/loop_validation.h"
 #include "lio_loopclosure/tic_toc.h"
 
 #include "scancontext/Scancontext.h"
@@ -200,6 +201,8 @@ double loopIcpEuclideanFitnessEpsilon;
 int loopIcpRansacIterations;
 double loopIcpFitnessScoreThreshold;
 std::string loopValidationMode = "legacy";
+lio_loopclosure::LoopIcpInitialization loopIcpInitialization =
+    lio_loopclosure::LoopIcpInitialization::TranslationOnly;
 double loopPoseDistanceThreshold = 0.0;
 int loopConfirmationCount = 1;
 
@@ -888,10 +891,6 @@ std::optional<gtsam::Pose3> doICPVirtualRelative(int _loop_kf_idx, int _curr_kf_
         pubLoopSubmapLocal->publish(targetKeyframeCloudMsg);
     }
 
-    // ICP Settings
-    pcl::IterativeClosestPoint<PointType, PointType> icp;
-    configureICP(icp);
-
     // Wrap shared_ptrs around our value clouds for PCL's shared_ptr-based API
     // These are lightweight wrappers created just before use — no storage or aliasing.
     pcl::PointCloud<PointType>::Ptr cureKeyframeCloudPtr(new pcl::PointCloud<PointType>(cureKeyframeCloud));
@@ -917,52 +916,59 @@ std::optional<gtsam::Pose3> doICPVirtualRelative(int _loop_kf_idx, int _curr_kf_
     const float dy = static_cast<float>(loop_pose_est.y - curr_pose_est.y);
     const float dz = static_cast<float>(loop_pose_est.z - curr_pose_est.z);
 
-    icp.setInputSource(cureKeyframeCloudPtr);
-    icp.setInputTarget(targetKeyframeCloudPtr);
-
-    struct ICPInitGuessCandidate {
-        Eigen::Matrix4f guess;
-    };
-
-    std::vector<ICPInitGuessCandidate> init_guess_candidates;
-    // Final behavior: Scan Context only selects the loop candidate pair. Its yaw
-    // is not used in ICP initialization; ICP receives translation only.
-    Eigen::Affine3f guess_trans_zero_yaw = pcl::getTransformation(dx, dy, dz, 0.0f, 0.0f, 0.0f);
-    init_guess_candidates.push_back({guess_trans_zero_yaw.matrix()});
+    // The initial guess is selected by loop_icp_init (effective only in
+    // hardened mode). Legacy resolves to the upstream translation-only guess.
+    lio_loopclosure::LoopIcpInitialization effective_init_mode = loopIcpInitialization;
+    float effective_sc_yaw_rad = _yaw_diff_rad;
+    if (effective_init_mode == lio_loopclosure::LoopIcpInitialization::ScanContextYaw &&
+        !std::isfinite(effective_sc_yaw_rad)) {
+        RCLCPP_WARN(g_node->get_logger(),
+                    "[SC loop] ICP init=scan_context_yaw has non-finite SC yaw prev=%d curr=%d; falling back to translation.",
+                    _loop_kf_idx, _curr_kf_idx);
+        effective_init_mode = lio_loopclosure::LoopIcpInitialization::TranslationOnly;
+        effective_sc_yaw_rad = 0.0f;
+    }
+    const Eigen::Matrix4f history_world =
+        Pose6DtoGTSAMPose3(loop_pose_est).matrix().cast<float>();
+    const Eigen::Matrix4f current_world =
+        Pose6DtoGTSAMPose3(curr_pose_est).matrix().cast<float>();
+    const Eigen::Matrix4f init_guess = lio_loopclosure::makeLoopIcpInitialGuess(
+        effective_init_mode, history_world, current_world, effective_sc_yaw_rad);
+    const float guess_yaw_deg = rad2deg(std::atan2(init_guess(1, 0), init_guess(0, 0)));
 
     bool best_converged = false;
     double best_score = std::numeric_limits<double>::max();
     Eigen::Matrix4f best_transform = Eigen::Matrix4f::Identity();
 
     RCLCPP_INFO(g_node->get_logger(),
-                "[SC loop] ICP input prev=%d curr=%d source=%zu target=%zu trans_init=[%.3f %.3f %.3f]",
+                "[SC loop] ICP input prev=%d curr=%d source=%zu target=%zu trans_init=[%.3f %.3f %.3f] icp_init=%s guess_yaw_deg=%.3f sc_yaw_deg=%.3f",
                 _loop_kf_idx, _curr_kf_idx, cureKeyframeCloudPtr->size(), targetKeyframeCloudPtr->size(),
-                dx, dy, dz);
+                dx, dy, dz,
+                lio_loopclosure::loopIcpInitializationName(effective_init_mode),
+                guess_yaw_deg, rad2deg(effective_sc_yaw_rad));
 
-    for (const auto& candidate : init_guess_candidates) {
-        pcl::IterativeClosestPoint<PointType, PointType> icp_try;
-        configureICP(icp_try);
-        icp_try.setInputSource(cureKeyframeCloudPtr);
-        icp_try.setInputTarget(targetKeyframeCloudPtr);
+    pcl::IterativeClosestPoint<PointType, PointType> icp_try;
+    configureICP(icp_try);
+    icp_try.setInputSource(cureKeyframeCloudPtr);
+    icp_try.setInputTarget(targetKeyframeCloudPtr);
 
-        pcl::PointCloud<PointType> unused_result;
-        icp_try.align(unused_result, candidate.guess);
+    pcl::PointCloud<PointType> unused_result;
+    icp_try.align(unused_result, init_guess);
 
-        const bool converged = icp_try.hasConverged();
-        const double score = icp_try.getFitnessScore();
-
-        if (converged && std::isfinite(score) && score < best_score) {
-            best_converged = true;
-            best_score = score;
-            best_transform = icp_try.getFinalTransformation();
-        }
+    const bool converged = icp_try.hasConverged();
+    const double score = icp_try.getFitnessScore();
+    if (converged && std::isfinite(score)) {
+        best_converged = true;
+        best_score = score;
+        best_transform = icp_try.getFinalTransformation();
     }
 
     const double inlier_distance = std::sqrt(loopIcpFitnessScoreThreshold);
     if (best_converged == false) {
         RCLCPP_WARN(g_node->get_logger(),
-                    "[SC loop] ICP rejected prev=%d curr=%d reason=not_converged best_fitness=%f threshold=%.3f.",
-                    _loop_kf_idx, _curr_kf_idx, best_score, loopIcpFitnessScoreThreshold);
+                    "[SC loop] ICP rejected prev=%d curr=%d reason=not_converged best_fitness=%f threshold=%.3f icp_init=%s.",
+                    _loop_kf_idx, _curr_kf_idx, best_score, loopIcpFitnessScoreThreshold,
+                    lio_loopclosure::loopIcpInitializationName(effective_init_mode));
         return std::nullopt;
     }
     if (best_score > loopIcpFitnessScoreThreshold) {
@@ -970,9 +976,10 @@ std::optional<gtsam::Pose3> doICPVirtualRelative(int _loop_kf_idx, int _curr_kf_
             cureKeyframeCloud, targetKeyframeCloudPtr, best_transform,
             loopIcpMaxCorrespondenceDistance, inlier_distance);
         RCLCPP_INFO(g_node->get_logger(),
-                    "[SC loop] ICP rejected prev=%d curr=%d reason=fitness_above_threshold fitness=%f threshold=%.3f matched_points=%zu inlier_points=%zu.",
+                    "[SC loop] ICP rejected prev=%d curr=%d reason=fitness_above_threshold fitness=%f threshold=%.3f matched_points=%zu inlier_points=%zu icp_init=%s.",
                     _loop_kf_idx, _curr_kf_idx, best_score, loopIcpFitnessScoreThreshold,
-                    stats.correspondence_points, stats.inlier_points);
+                    stats.correspondence_points, stats.inlier_points,
+                    lio_loopclosure::loopIcpInitializationName(effective_init_mode));
         return std::nullopt;
     }
 
@@ -990,9 +997,10 @@ std::optional<gtsam::Pose3> doICPVirtualRelative(int _loop_kf_idx, int _curr_kf_
         cureKeyframeCloud, targetKeyframeCloudPtr, transform_matrix,
         loopIcpMaxCorrespondenceDistance, inlier_distance);
     RCLCPP_INFO(g_node->get_logger(),
-                "[SC loop] ICP accepted prev=%d curr=%d fitness=%f threshold=%.3f matched_points=%zu inlier_points=%zu.",
+                "[SC loop] ICP accepted prev=%d curr=%d fitness=%f threshold=%.3f matched_points=%zu inlier_points=%zu icp_init=%s.",
                 _loop_kf_idx, _curr_kf_idx, best_score, loopIcpFitnessScoreThreshold,
-                stats.correspondence_points, stats.inlier_points);
+                stats.correspondence_points, stats.inlier_points,
+                lio_loopclosure::loopIcpInitializationName(effective_init_mode));
 
     Eigen::Affine3f correctionLidarFrame;
     correctionLidarFrame.matrix() = transform_matrix;
@@ -1731,27 +1739,69 @@ int main(int argc, char **argv)
     g_node->declare_parameter<double>("sc_max_radius", 80.0);
     scMaximumRadius = g_node->get_parameter("sc_max_radius").as_double();
 
-    keyframeVoxelSize = declarePositiveDoubleParameter(g_node, "keyframe_voxel_size", 0.4);
-    loopIcpSubmapSearchNum = declareIntParameterAtLeast(g_node, "loop_icp_submap_search_num", 5, 0);
-    loopIcpMinSourcePoints = declareIntParameterAtLeast(g_node, "loop_icp_min_source_points", 50, 1);
-    loopIcpMinTargetPoints = declareIntParameterAtLeast(g_node, "loop_icp_min_target_points", 200, 1);
-    loopIcpMaxCorrespondenceDistance = declarePositiveDoubleParameter(
+    // Declare and validate every knob so configuration mistakes are reported,
+    // then resolve once against the mode. Legacy ignores all PR2/PR3/PR4
+    // overrides and uses the upstream constants.
+    lio_loopclosure::LoopValidationOptions configuredLoopOptions;
+    configuredLoopOptions.keyframe_voxel_size =
+        declarePositiveDoubleParameter(g_node, "keyframe_voxel_size", 0.4);
+    configuredLoopOptions.submap_search_num =
+        declareIntParameterAtLeast(g_node, "loop_icp_submap_search_num", 5, 0);
+    configuredLoopOptions.min_source_points =
+        declareIntParameterAtLeast(g_node, "loop_icp_min_source_points", 50, 1);
+    configuredLoopOptions.min_target_points =
+        declareIntParameterAtLeast(g_node, "loop_icp_min_target_points", 200, 1);
+    configuredLoopOptions.max_correspondence_distance = declarePositiveDoubleParameter(
         g_node, "loop_icp_max_correspondence_distance", 50.0);
-    loopIcpMaxIterations = declareIntParameterAtLeast(g_node, "loop_icp_max_iterations", 30, 1);
-    loopIcpTransformationEpsilon = declarePositiveDoubleParameter(
+    configuredLoopOptions.max_iterations =
+        declareIntParameterAtLeast(g_node, "loop_icp_max_iterations", 30, 1);
+    configuredLoopOptions.transformation_epsilon = declarePositiveDoubleParameter(
         g_node, "loop_icp_transformation_epsilon", 1e-6);
-    loopIcpEuclideanFitnessEpsilon = declarePositiveDoubleParameter(
+    configuredLoopOptions.euclidean_fitness_epsilon = declarePositiveDoubleParameter(
         g_node, "loop_icp_euclidean_fitness_epsilon", 1e-6);
-    loopIcpRansacIterations = declareIntParameterAtLeast(g_node, "loop_icp_ransac_iterations", 5, 0);
-    loopIcpFitnessScoreThreshold = declarePositiveDoubleParameter(
+    configuredLoopOptions.ransac_iterations =
+        declareIntParameterAtLeast(g_node, "loop_icp_ransac_iterations", 5, 0);
+    configuredLoopOptions.fitness_score_threshold = declarePositiveDoubleParameter(
         g_node, "loop_icp_fitness_score_threshold", 0.3);
+    const std::string loopIcpInitName = declareChoiceParameter(
+        g_node, "loop_icp_init", "translation",
+        std::vector<std::string>{"translation", "relative_rotation", "scan_context_yaw"});
+    configuredLoopOptions.icp_initialization =
+        lio_loopclosure::parseLoopIcpInitialization(loopIcpInitName).value_or(
+            lio_loopclosure::LoopIcpInitialization::TranslationOnly);
     loopValidationMode = declareChoiceParameter(
         g_node, "loop_validation_mode", "legacy",
         std::vector<std::string>{"legacy", "hardened"});
-    loopPoseDistanceThreshold = declareNonNegativeDoubleParameter(
+    configuredLoopOptions.pose_distance_threshold = declareNonNegativeDoubleParameter(
         g_node, "loop_pose_distance_threshold", 0.0);
-    loopConfirmationCount = declareIntParameterAtLeast(
+    configuredLoopOptions.confirmation_count = declareIntParameterAtLeast(
         g_node, "loop_confirmation_count", 1, 1);
+
+    const bool hardened = loopValidationMode == "hardened";
+    const lio_loopclosure::LoopValidationOptions effectiveLoopOptions =
+        lio_loopclosure::effectiveLoopValidationOptions(hardened, configuredLoopOptions);
+    keyframeVoxelSize = effectiveLoopOptions.keyframe_voxel_size;
+    loopIcpSubmapSearchNum = effectiveLoopOptions.submap_search_num;
+    loopIcpMinSourcePoints = effectiveLoopOptions.min_source_points;
+    loopIcpMinTargetPoints = effectiveLoopOptions.min_target_points;
+    loopIcpMaxCorrespondenceDistance = effectiveLoopOptions.max_correspondence_distance;
+    loopIcpMaxIterations = effectiveLoopOptions.max_iterations;
+    loopIcpTransformationEpsilon = effectiveLoopOptions.transformation_epsilon;
+    loopIcpEuclideanFitnessEpsilon = effectiveLoopOptions.euclidean_fitness_epsilon;
+    loopIcpRansacIterations = effectiveLoopOptions.ransac_iterations;
+    loopIcpFitnessScoreThreshold = effectiveLoopOptions.fitness_score_threshold;
+    loopIcpInitialization = effectiveLoopOptions.icp_initialization;
+    loopPoseDistanceThreshold = effectiveLoopOptions.pose_distance_threshold;
+    loopConfirmationCount = effectiveLoopOptions.confirmation_count;
+    RCLCPP_INFO(g_node->get_logger(),
+                "[SC loop] validation mode=%s effective keyframe_voxel_size=%.3f icp_submap=%d min_source=%d min_target=%d max_corr=%.3f max_iters=%d transform_eps=%.3g fitness_eps=%.3g ransac_iters=%d fitness_threshold=%.3f icp_init=%s pose_distance_threshold=%.3f confirmation=%d.",
+                loopValidationMode.c_str(), keyframeVoxelSize, loopIcpSubmapSearchNum,
+                loopIcpMinSourcePoints, loopIcpMinTargetPoints,
+                loopIcpMaxCorrespondenceDistance, loopIcpMaxIterations,
+                loopIcpTransformationEpsilon, loopIcpEuclideanFitnessEpsilon,
+                loopIcpRansacIterations, loopIcpFitnessScoreThreshold,
+                lio_loopclosure::loopIcpInitializationName(loopIcpInitialization),
+                loopPoseDistanceThreshold, loopConfirmationCount);
 
     ISAM2Params parameters;
     parameters.relinearizeThreshold = 0.01;

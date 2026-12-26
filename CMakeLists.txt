@@ -67,4 +67,10 @@ install(DIRECTORY
   DESTINATION share/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_loop_validation test/test_loop_validation.cpp)
+  target_include_directories(test_loop_validation PRIVATE include)
+endif()
+
 ament_package()

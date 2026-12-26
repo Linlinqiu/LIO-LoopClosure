@@ -55,6 +55,13 @@ colcon build --packages-select lio_loopclosure
 source install/setup.bash
 ```
 
+本包的纯逻辑单元测试使用 `ament_cmake_gtest`（构建时自动编译）：
+
+```bash
+colcon test --packages-select lio_loopclosure --ctest-args -R test_loop_validation
+colcon test-result --test-result-base build/lio_loopclosure
+```
+
 ## 使用方式
 
 ### 订阅的话题
@@ -97,6 +104,13 @@ ros2 launch lio_loopclosure pointlio_mid360.launch.py
 
 **启动参数：**
 
+`keyframe_voxel_size`、所有 `loop_icp_*`、`loop_pose_distance_threshold` 和
+`loop_confirmation_count` 是加固参数：**仅在 `loop_validation_mode:=hardened`
+时生效**。`legacy`（默认）会声明并校验这些参数，但忽略其值，始终使用上游的
+0.4 m 关键帧体素、前后 5 帧子图、最多 50 m 对应、30 次迭代、fitness 阈值 0.3
+以及仅平移的 ICP 初值。其余参数（关键帧触发间隔、Scan Context 阈值和半径等）与
+上游行为一致，在两种模式下都生效。
+
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `keyframe_meter_gap` | 0.5 | 触发新关键帧的最小累积平移（米） |
@@ -104,7 +118,7 @@ ros2 launch lio_loopclosure pointlio_mid360.launch.py
 | `sc_dist_thres` | 0.2 / 0.3 | Scan Context 余弦距离阈值，低于该值视为回环 |
 | `sc_max_radius` | 80.0 / 40.0 | Scan Context 分格的最大有效距离（米） |
 | `mapviz_filter_size` | 0.4 | 地图可视化体素滤波的叶子大小（米） |
-| `keyframe_voxel_size` | 0.4 | 关键帧点云降采样体素叶子大小（米） |
+| `keyframe_voxel_size` | 0.4 | hardened：关键帧点云降采样体素叶子大小（米） |
 | `loop_icp_submap_search_num` | 5 | ICP 目标子图前后扩展的关键帧数量 |
 | `loop_icp_min_source_points` | 50 | ICP 源点云最少点数 |
 | `loop_icp_min_target_points` | 200 | ICP 目标点云最少点数 |
@@ -114,18 +128,49 @@ ros2 launch lio_loopclosure pointlio_mid360.launch.py
 | `loop_icp_euclidean_fitness_epsilon` | 1e-6 | ICP 欧氏误差收敛阈值 |
 | `loop_icp_ransac_iterations` | 5 | ICP RANSAC 迭代次数 |
 | `loop_icp_fitness_score_threshold` | 0.3 | ICP 接受回环的最大 fitness score |
-| `loop_validation_mode` | `legacy` | 回环验证模式：`legacy` 保持原有行为，`hardened` 启用候选门限 |
-| `loop_pose_distance_threshold` | 0.0 | hardened 模式下候选历史帧与当前帧的平移距离上限（米）；0 表示禁用 |
-| `loop_confirmation_count` | 1 | hardened 模式下同一历史候选连续确认所需的检测次数；1 表示禁用 |
+| `loop_validation_mode` | `legacy` | `legacy` 忽略全部加固参数并使用上游常量；`hardened` 启用配置的 PR2/PR3/PR4 参数 |
+| `loop_pose_distance_threshold` | 0.0 | hardened：候选历史帧与当前帧的平移距离上限（米）；0 表示禁用 |
+| `loop_confirmation_count` | 1 | hardened：同一历史候选连续确认所需的检测次数；1 表示禁用 |
+| `loop_icp_init` | `translation` | hardened：ICP 初值策略，`translation`、`relative_rotation` 或 `scan_context_yaw` |
 | `save_directory` | `$HOME/.../data/` | 保存优化位姿和逐帧点云的目录 |
 | `map_save_directory` | `$HOME/.../map/` | 保存 PCD 地图文件的目录 |
 | `rviz_lio_loopclosure` | `true` / `false` | 是否自动启动 RViz2 可视化 |
 
-回环验证参数默认保持 `legacy` 行为，便于兼容已有配置。启用 `loop_validation_mode:=hardened` 后，
-`loop_pose_distance_threshold` 会在进入 ICP 前拒绝位姿距离过大的候选，`loop_confirmation_count`
-要求同一历史候选在连续检测中再次被检出后才入队。建议先在 `loop_validation_mode:=hardened` 且
-两个门限保持关闭（阈值 0、确认数 1）下收集日志，再按场景尺度设置距离阈值和确认帧数；日志中的
-`candidate rejected` 与 `candidate confirmation` 可用于调参。
+回环验证参数默认保持 `legacy` 行为，便于兼容已有配置。启动日志中的
+`validation mode=... effective ...` 给出实际生效值。切换到 `hardened` 后：
+
+- `loop_pose_distance_threshold` 在进入 ICP 前拒绝平移距离过大的候选；
+  `loop_confirmation_count` 要求同一历史候选在连续检测中再次被检出后才入队。
+  日志中的 `candidate rejected` 与 `candidate confirmation` 可用于调参。
+- `loop_icp_max_correspondence_distance`、`loop_icp_fitness_score_threshold` 等
+  ICP 阈值可以收紧；启动文件本身只提供上游默认值，收紧值需要显式传入，或在
+  参数 YAML 中配置。
+- `loop_icp_init` 选择唯一一个 ICP 初值候选（不会并行尝试多个初值）：
+  - `translation`：与上游相同，平移差 `t_history - t_current` + 单位旋转。
+  - `relative_rotation`：使用当前位姿估计构造 `T_history_world * T_current_world^-1`，
+    旋转和位移都把当前点云当作整体刚体映射到历史世界系。它只是初值，不直接成为
+    回环因子；最终约束仍由 ICP 收敛结果与 fitness 检查决定。
+  - `scan_context_yaw`：使用检测得到的 Scan Context 列平移角，绕**当前估计位置**
+    旋转再平移到历史估计位置。该角度在 Scan Context 中已带有校正方向；历史上
+    只需平移、无需旋转时，它会退化为 `translation`。
+
+例如，下面只演示如何显式启用旋转初值；两个 ICP 阈值的数值是待实验标定的示例，
+不是已验证的推荐值：
+
+```bash
+ros2 launch lio_loopclosure pointlio_mid360.launch.py \
+  loop_validation_mode:=hardened \
+  loop_icp_init:=relative_rotation \
+  loop_icp_max_correspondence_distance:=5.0 \
+  loop_icp_fitness_score_threshold:=0.15 \
+  loop_pose_distance_threshold:=2.0 \
+  loop_confirmation_count:=3
+```
+
+一次完整 A/B 应比较 legacy、仅加固门限、加固门限 + 旋转初值、进一步收紧阈值。
+当前实现不包含 PR5（二期可选）：没有关键帧历史上限、优化前后一致性检查或失败回滚；
+iSAM2 更新仍沿用上游直接 `update` 的流程。上述加固是否降低误检或改善轨迹精度，
+需要用带闭环且最好带真值的多个序列评估。
 
 ### 生成地图的典型流程
 
@@ -218,6 +263,7 @@ lio_loopclosure/
 ├── include/
 │   ├── lio_loopclosure/
 │   │   ├── common.h              # PointType, Pose6D, 角度工具函数
+│   │   ├── loop_validation.h     # 加固参数裁决与 ICP 初值纯逻辑
 │   │   └── tic_toc.h             # TicToc 计时工具
 │   └── scancontext/
 │       ├── Scancontext.h          # SCManager 类声明
@@ -225,7 +271,9 @@ lio_loopclosure/
 │       ├── nanoflann.hpp          # KD-Tree 库（纯头文件）
 │       └── KDTreeVectorOfVectorsAdaptor.h  # nanoflann 适配器
 ├── src/
-│   └── laserPosegraphOptimization.cpp   # 主节点（约 1450 行）
+│   └── laserPosegraphOptimization.cpp   # 主节点
+├── test/
+│   └── test_loop_validation.cpp    # 参数兼容与初值变换单元测试
 ├── launch/
 │   ├── fastlio_ouster64.launch.py       # FAST-LIO2 + Ouster64 启动文件
 │   └── pointlio_mid360.launch.py        # Point-LIO + Mid-360 启动文件

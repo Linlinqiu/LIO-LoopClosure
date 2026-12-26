@@ -26,6 +26,7 @@ def generate_launch_description():
     loop_icp_ransac_iterations = LaunchConfiguration('loop_icp_ransac_iterations')
     loop_icp_fitness_score_threshold = LaunchConfiguration('loop_icp_fitness_score_threshold')
     loop_validation_mode = LaunchConfiguration('loop_validation_mode')
+    loop_icp_init = LaunchConfiguration('loop_icp_init')
     loop_pose_distance_threshold = LaunchConfiguration('loop_pose_distance_threshold')
     loop_confirmation_count = LaunchConfiguration('loop_confirmation_count')
 
@@ -52,6 +53,7 @@ def generate_launch_description():
                 'loop_icp_ransac_iterations': loop_icp_ransac_iterations,
                 'loop_icp_fitness_score_threshold': loop_icp_fitness_score_threshold,
                 'loop_validation_mode': loop_validation_mode,
+                'loop_icp_init': loop_icp_init,
                 'loop_pose_distance_threshold': loop_pose_distance_threshold,
                 'loop_confirmation_count': loop_confirmation_count,
                 'save_directory': save_directory,
@@ -96,6 +98,11 @@ def generate_launch_description():
         DeclareLaunchArgument('loop_icp_ransac_iterations', default_value='5'),
         DeclareLaunchArgument('loop_icp_fitness_score_threshold', default_value='0.3'),
         DeclareLaunchArgument('loop_validation_mode', default_value='legacy'),
+        DeclareLaunchArgument(
+            'loop_icp_init',
+            default_value='translation',
+            description='hardened only: translation, relative_rotation or scan_context_yaw',
+        ),
         DeclareLaunchArgument('loop_pose_distance_threshold', default_value='0.0'),
         DeclareLaunchArgument('loop_confirmation_count', default_value='1'),
         DeclareLaunchArgument(
